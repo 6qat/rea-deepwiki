@@ -43,7 +43,7 @@ export interface HistoryEntry {
 export type WebviewToExtensionMessage =
   | { type: "ready" }
   | { type: "openFileLocation"; uri: string; line: number; column?: number }
-  | { type: "openFileCitation"; path: string; line: number }
+  | { type: "openFileCitation"; path: string; line?: number; endLine?: number; column?: number }
   | { type: "followupClick"; question: string; qaId?: string }
   | { type: "askCustomQuestion"; question: string; qaId?: string }
   | { type: "openInHermes"; question: string; answer?: string }

@@ -9,6 +9,7 @@ import type {
   WebviewToExtensionMessage,
 } from "../types";
 import { getDeepWikiWebviewContent } from "./deepwikiHtml";
+import { resolveCitationCandidates, toWorkspaceSearchGlob } from "./fileCitations";
 import { DEFAULT_MODEL } from "./modelList";
 import { ModelStore } from "./modelStore";
 
@@ -22,6 +23,13 @@ const wikiHermesMessages = {
 function getOutputLanguage(): OutputLanguage {
   const lang = vscode.workspace.getConfiguration("deepwiki").get<string>("outputLanguage", "en");
   return lang === "pt-BR" ? "pt-BR" : "en";
+}
+
+function sharedPrefixLength(a: string, b: string): number {
+  const max = Math.min(a.length, b.length);
+  let i = 0;
+  while (i < max && a[i] === b[i]) i++;
+  return i;
 }
 
 function configTargetFor(
@@ -171,7 +179,7 @@ export class DeepWikiViewProvider implements vscode.WebviewViewProvider {
           await this.handleOpenFileLocation(msg.uri, msg.line, msg.column);
           break;
         case "openFileCitation":
-          await this.handleOpenFileCitation(msg.path, msg.line);
+          await this.handleOpenFileCitation(msg.path, msg.line, msg.endLine, msg.column);
           break;
         case "historySelect":
           this._session.navigateTo(msg.index);
@@ -262,38 +270,78 @@ export class DeepWikiViewProvider implements vscode.WebviewViewProvider {
     }
   }
 
-  private async handleOpenFileCitation(citationPath: string, line: number): Promise<void> {
+  private async handleOpenFileCitation(
+    citationPath: string,
+    line?: number,
+    endLine?: number,
+    column?: number,
+  ): Promise<void> {
     try {
-      let targetUri: vscode.Uri | undefined;
-      const workspaceFolders = vscode.workspace.workspaceFolders;
-
-      if (workspaceFolders) {
-        for (const folder of workspaceFolders) {
-          const candidate = vscode.Uri.joinPath(folder.uri, citationPath);
-          try {
-            await vscode.workspace.fs.stat(candidate);
-            targetUri = candidate;
-            break;
-          } catch {
-            // continue search
-          }
-        }
-      }
-
+      const targetUri = await this.resolveCitationUri(citationPath);
       if (!targetUri) {
-        // Try direct file path
-        targetUri = vscode.Uri.file(citationPath);
+        vscode.window.showErrorMessage(`Could not find cited file: ${citationPath}`);
+        return;
       }
 
       const doc = await vscode.workspace.openTextDocument(targetUri);
-      const pos = new vscode.Position(Math.max(0, line - 1), 0);
-      await vscode.window.showTextDocument(doc, {
-        selection: new vscode.Range(pos, pos),
-        preview: false,
-      });
+      const options: vscode.TextDocumentShowOptions = { preview: false };
+
+      if (line !== undefined && doc.lineCount > 0) {
+        const startLineIdx = Math.min(Math.max(0, line - 1), doc.lineCount - 1);
+        if (endLine !== undefined && endLine >= line) {
+          const endLineIdx = Math.min(Math.max(startLineIdx, endLine - 1), doc.lineCount - 1);
+          const endChar = doc.lineAt(endLineIdx).text.length;
+          options.selection = new vscode.Range(startLineIdx, 0, endLineIdx, endChar);
+        } else {
+          const colIdx = Math.max(0, (column ?? 1) - 1);
+          const pos = new vscode.Position(startLineIdx, colIdx);
+          options.selection = new vscode.Range(pos, pos);
+        }
+      }
+
+      await vscode.window.showTextDocument(doc, options);
     } catch (_err: any) {
       vscode.window.showErrorMessage(`Could not find cited file: ${citationPath}`);
     }
+  }
+
+  private async resolveCitationUri(citationPath: string): Promise<vscode.Uri | undefined> {
+    const folders = (vscode.workspace.workspaceFolders ?? []).map((folder) => ({
+      name: folder.name,
+      fsPath: folder.uri.fsPath,
+    }));
+
+    const currentSymbol = this._session.currentArticle?.symbol;
+    const symbolContext = currentSymbol
+      ? {
+          fsPath: vscode.Uri.parse(currentSymbol.uri).fsPath,
+          relativePath: currentSymbol.relativePath,
+        }
+      : undefined;
+
+    for (const candidatePath of resolveCitationCandidates(citationPath, folders, symbolContext)) {
+      const candidateUri = vscode.Uri.file(candidatePath);
+      try {
+        await vscode.workspace.fs.stat(candidateUri);
+        return candidateUri;
+      } catch {
+        // try next candidate
+      }
+    }
+
+    const glob = toWorkspaceSearchGlob(citationPath);
+    const matches = await vscode.workspace.findFiles(glob, "**/node_modules/**", 5);
+    if (matches.length === 0) return undefined;
+    if (matches.length === 1 || !symbolContext) return matches[0];
+
+    // Prefer the match closest in path prefix to the currently viewed symbol.
+    const currentNormalized = symbolContext.fsPath.replaceAll("\\", "/");
+    return matches.reduce((best, item) =>
+      sharedPrefixLength(item.fsPath.replaceAll("\\", "/"), currentNormalized) >
+      sharedPrefixLength(best.fsPath.replaceAll("\\", "/"), currentNormalized)
+        ? item
+        : best,
+    );
   }
 
   private postToAllWebviews(message: ExtensionToWebviewMessage): void {

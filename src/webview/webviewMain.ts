@@ -1,4 +1,11 @@
 import type { WebviewToExtensionMessage } from "../types.ts";
+import {
+  type FileCitation,
+  findTextCitations,
+  formatCitationTooltip,
+  parseCitationHref,
+  parseInlineCitation,
+} from "./fileCitations.ts";
 import { DEFAULT_MODEL } from "./modelList.ts";
 import { applyHostMessage, getPanelStrings, initialPanelView, type PanelQa } from "./panelView.ts";
 
@@ -511,25 +518,88 @@ declare const hljs: {
     if (enhance) enhanceCodeBlocks(el);
   }
 
+  function applyCitationAttributes(link: HTMLAnchorElement, citation: FileCitation): void {
+    link.classList.add("deepwiki-citation-link");
+    link.dataset.citationPath = citation.path;
+    if (citation.line !== undefined) {
+      link.dataset.citationLine = String(citation.line);
+    } else {
+      delete link.dataset.citationLine;
+    }
+    if (citation.endLine !== undefined) {
+      link.dataset.citationEndLine = String(citation.endLine);
+    } else {
+      delete link.dataset.citationEndLine;
+    }
+    if (citation.column !== undefined) {
+      link.dataset.citationColumn = String(citation.column);
+    } else {
+      delete link.dataset.citationColumn;
+    }
+    link.title = formatCitationTooltip(citation, view.language);
+  }
+
+  function createCitationAnchor(citation: FileCitation, textLink = false): HTMLAnchorElement {
+    const link = document.createElement("a");
+    link.href = "#";
+    applyCitationAttributes(link, citation);
+    if (textLink) link.classList.add("deepwiki-citation-text-link");
+    return link;
+  }
+
   function bindCitationLinks(container: HTMLElement): void {
-    for (const link of container.querySelectorAll("a")) {
+    // 1. Existing Markdown links pointing to local/workspace files or deepwiki command URIs.
+    for (const link of container.querySelectorAll<HTMLAnchorElement>("a")) {
       const href = link.getAttribute("href") || "";
-      if (!href.startsWith("command:deepwiki.openFileCitation")) continue;
-      link.addEventListener("click", (event) => {
-        event.preventDefault();
-        try {
-          const query = href.split("?")[1];
-          if (!query) return;
-          const decoded = JSON.parse(decodeURIComponent(query)) as [string, number?];
-          vscode.postMessage({
-            type: "openFileCitation",
-            path: decoded[0],
-            line: decoded[1] || 1,
-          });
-        } catch (err) {
-          console.error("Failed to parse citation link", err);
+      const citation = parseCitationHref(href);
+      if (!citation) continue;
+      applyCitationAttributes(link, citation);
+    }
+
+    // 2. Inline `<code>` citations (e.g. `src/main/java/Conexao.java:40-51`), excluding `<pre>` and `<a>`.
+    for (const code of [...container.querySelectorAll("code")]) {
+      if (code.closest("pre") || code.closest("a")) continue;
+      const citation = parseInlineCitation(code.textContent ?? "");
+      if (!citation) continue;
+      const link = createCitationAnchor(citation);
+      code.parentNode?.insertBefore(link, code);
+      link.appendChild(code);
+    }
+
+    // 3. Plain-text file citations in prose (outside `<a>`, `<code>`, `<pre>`).
+    const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT);
+    const pendingNodes: { node: Text; matches: ReturnType<typeof findTextCitations> }[] = [];
+    let current = walker.nextNode();
+    while (current) {
+      const textNode = current as Text;
+      const parentEl = textNode.parentElement;
+      if (parentEl && !parentEl.closest("a, code, pre, script, style")) {
+        const value = textNode.nodeValue ?? "";
+        const matches = findTextCitations(value);
+        if (matches.length > 0) {
+          pendingNodes.push({ node: textNode, matches });
         }
-      });
+      }
+      current = walker.nextNode();
+    }
+
+    for (const { node, matches } of pendingNodes) {
+      const value = node.nodeValue ?? "";
+      const fragment = document.createDocumentFragment();
+      let cursor = 0;
+      for (const match of matches) {
+        if (match.start > cursor) {
+          fragment.appendChild(document.createTextNode(value.slice(cursor, match.start)));
+        }
+        const link = createCitationAnchor(match.citation, true);
+        link.textContent = match.raw;
+        fragment.appendChild(link);
+        cursor = match.end;
+      }
+      if (cursor < value.length) {
+        fragment.appendChild(document.createTextNode(value.slice(cursor)));
+      }
+      node.parentNode?.replaceChild(fragment, node);
     }
   }
 
@@ -675,6 +745,26 @@ declare const hljs: {
   copyBtn?.addEventListener("click", () => {
     vscode.postMessage({ type: "copyMarkdown", markdown: view.markdown });
   });
+  articleContainer.addEventListener("click", (event) => {
+    const link = (event.target as HTMLElement | null)?.closest<HTMLAnchorElement>(
+      "a.deepwiki-citation-link",
+    );
+    if (!link) return;
+    event.preventDefault();
+    const path = link.dataset.citationPath;
+    if (!path) return;
+    const line = parseOptionalInt(link.dataset.citationLine);
+    const endLine = parseOptionalInt(link.dataset.citationEndLine);
+    const column = parseOptionalInt(link.dataset.citationColumn);
+    vscode.postMessage({
+      type: "openFileCitation",
+      path,
+      ...(line !== undefined ? { line } : {}),
+      ...(endLine !== undefined ? { endLine } : {}),
+      ...(column !== undefined ? { column } : {}),
+    });
+  });
+
   symbolLinkEl.addEventListener("click", () => {
     if (!view.symbol) return;
     vscode.postMessage({
@@ -684,6 +774,12 @@ declare const hljs: {
       column: view.symbol.selectionRange.startColumn,
     });
   });
+
+  function parseOptionalInt(raw?: string): number | undefined {
+    if (!raw) return undefined;
+    const parsed = Number.parseInt(raw, 10);
+    return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined;
+  }
 
   function required(id: string): HTMLElement {
     const el = document.getElementById(id);

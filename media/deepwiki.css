@@ -669,6 +669,34 @@ body {
   background: #334155;
 }
 
+/* Clickable File Citations */
+.deepwiki-citation-link {
+  color: var(--vscode-textLink-foreground, #38bdf8);
+  text-decoration: none;
+  cursor: pointer;
+}
+.deepwiki-citation-link:hover {
+  text-decoration: underline;
+  color: var(--vscode-textLink-activeForeground, #7dd3fc);
+}
+.deepwiki-citation-link > code {
+  cursor: pointer;
+  color: var(--vscode-textLink-foreground, #38bdf8);
+  text-decoration: underline;
+  text-decoration-color: rgba(56, 189, 248, 0.45);
+  text-underline-offset: 2px;
+  transition:
+    border-color 0.15s ease,
+    background 0.15s ease,
+    color 0.15s ease;
+}
+.deepwiki-citation-link:hover > code {
+  background: #273449;
+  border-color: #38bdf8;
+  color: #7dd3fc;
+  text-decoration-color: #7dd3fc;
+}
+
 /* Follow-up Questions Chips */
 .deepwiki-follow-up-questions {
   margin-top: 28px;
